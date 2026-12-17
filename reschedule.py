@@ -2,6 +2,7 @@ import argparse
 import re
 import shutil
 import tempfile
+import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
@@ -454,8 +455,20 @@ def main() -> int:
 
         on_match = queue_slot_alert if args.notify_and_reschedule else None
         try:
-            while not reschedule_with_new_session(on_match=on_match):
-                sleep(NEW_SESSION_DELAY)
+            while True:
+                try:
+                    if reschedule_with_new_session(on_match=on_match):
+                        break
+                    delay = NEW_SESSION_DELAY
+                except AppointmentSubmissionUnknown:
+                    raise
+                except Exception:
+                    # A long-running checker must survive AIS outages and page
+                    # hiccups; start a fresh browser session after a pause.
+                    traceback.print_exc()
+                    log_message(f"Starting a new session in {SESSION_FAILURE_DELAY} seconds")
+                    delay = SESSION_FAILURE_DELAY
+                sleep(delay)
         except AppointmentSubmissionUnknown as error:
             log_message(str(error))
             return 1
