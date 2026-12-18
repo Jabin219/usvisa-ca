@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
 from itertools import count
+from pathlib import Path
 from time import sleep
 from urllib.parse import urljoin, urlsplit
 
@@ -35,6 +36,15 @@ from legacy_rescheduler import (
     select_consulate,
 )
 from settings import *
+
+
+# Written once a reschedule was submitted (or may have been). AIS allows only a
+# few reschedules, so a restarted process must not keep submitting new ones.
+SUBMISSION_MARKER = Path(__file__).with_name(".reschedule-submitted")
+
+
+def _mark_submission(note: str) -> None:
+    SUBMISSION_MARKER.write_text(f"{datetime.now():%Y-%m-%d %H:%M:%S} {note}\n")
 
 
 class SessionExpired(RuntimeError):
@@ -360,6 +370,10 @@ def reschedule_with_new_session(
         signed_in = False
         for attempt in range(attempts):
             try:
+                if attempt and not _is_login_page(driver.current_url):
+                    # AIS pages whose scripts stalled never render their
+                    # checkboxes; waiting on the same page again cannot help.
+                    driver.refresh()
                 if not signed_in or _is_login_page(driver.current_url):
                     signed_in = False
                     login(driver)
@@ -374,7 +388,11 @@ def reschedule_with_new_session(
             except (InvalidSessionIdException, NoSuchWindowException, BrowserConnectionError):
                 raise
             except Exception as error:
-                log_message(f"Unable to open the appointment form: {type(error).__name__}")
+                try:
+                    page = driver.title.split("|")[0].strip() or driver.current_url
+                except Exception:
+                    page = "unknown page"
+                log_message(f"Unable to open the appointment form: {type(error).__name__} on {page}")
                 if attempt + 1 < attempts:
                     sleep(FAIL_RETRY_DELAY)
                 elif signed_in and not check_only and not _is_login_page(driver.current_url):
@@ -444,6 +462,14 @@ def main() -> int:
     elif TEST_MODE:
         log_message("Test mode: preview a matching slot without submitting the appointment")
 
+    if SUBMISSION_MARKER.exists():
+        log_message(
+            f"Not checking: a reschedule was already submitted "
+            f"({SUBMISSION_MARKER.read_text().strip()}). "
+            f"Delete {SUBMISSION_MARKER.name} to start again."
+        )
+        return 0
+
     with ThreadPoolExecutor(max_workers=1) as alerts:
         queued: dict[date, Future[bool]] = {}
 
@@ -458,6 +484,8 @@ def main() -> int:
             while True:
                 try:
                     if reschedule_with_new_session(on_match=on_match):
+                        if not TEST_MODE:
+                            _mark_submission("submitted")
                         break
                     delay = NEW_SESSION_DELAY
                 except AppointmentSubmissionUnknown:
@@ -470,6 +498,7 @@ def main() -> int:
                     delay = SESSION_FAILURE_DELAY
                 sleep(delay)
         except AppointmentSubmissionUnknown as error:
+            _mark_submission(f"status unknown: {error}")
             log_message(str(error))
             return 1
     return 0

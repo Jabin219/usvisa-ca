@@ -165,3 +165,5 @@ local.py
 # Logs
 logs/
 *.log
+# Written after a reschedule is submitted; stops further automatic reschedules
+.reschedule-submitted
